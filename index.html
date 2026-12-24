@@ -330,6 +330,8 @@ function project(seg, which, camX, camY, camZ) {
 }
 
 function render(now) {
+  // clear every frame first — nothing may ever smear
+  ctx.fillStyle = '#a8c8e8'; ctx.fillRect(0, 0, W, H);
   // painted backdrop — real art, panning gently with the curves
   const bh = H * 0.60;
   if (artReady(IMG.backdrop)) {
@@ -368,7 +370,7 @@ function render(now) {
     seg.sx1 = p1.x; seg.sy1 = p1.y; seg.sw1 = p1.w;
     seg.sx2 = p2.x; seg.sy2 = p2.y; seg.sw2 = p2.w;
     seg.clip = maxY; seg.drawn = false;
-    if (p1.y >= p2.y || p2.y >= maxY) continue;   // behind a crest
+    if (p2.y >= maxY) continue;   // fully hidden behind nearer slope
     drawSlopeQuad(seg, n);
     seg.drawn = true;
     drawn.push(seg);
