@@ -418,7 +418,7 @@ function setFrame(key) {
 }
 
 // ============================== input ==============================
-let lastPX = null;
+let lastPX = null, lastMoveT = 0;
 function begin() {
   if (mode !== 'start') return;
   mode = 'ski';
@@ -433,15 +433,16 @@ window.addEventListener('pointermove', e => {
   if (!holding || lastPX === null) return;
   e.preventDefault();
   const dx = e.clientX - lastPX; lastPX = e.clientX;
-  steerInput = Math.max(-1.6, Math.min(1.6, steerInput + dx * 0.012));
+  lastMoveT = performance.now();
+  steerInput = Math.max(-1.35, Math.min(1.35, steerInput + dx * 0.012));
 }, { passive: false });
 window.addEventListener('pointerup', () => { holding = false; lastPX = null; });
 window.addEventListener('pointercancel', () => { holding = false; lastPX = null; });
 el('startBtn').addEventListener('click', begin);
 el('againBtn').addEventListener('click', resetRun);
 window.addEventListener('keydown', e => {
-  if (e.key === 'ArrowLeft') steerInput = -1.2;
-  if (e.key === 'ArrowRight') steerInput = 1.2;
+  if (e.key === 'ArrowLeft') { steerInput = -1.2; lastMoveT = performance.now(); }
+  if (e.key === 'ArrowRight') { steerInput = 1.2; lastMoveT = performance.now(); }
   if (e.key === ' ') holding = true;
   begin();
 });
@@ -525,7 +526,8 @@ function step(dt, now) {
   if (invulnT > 0) invulnT -= dt;
   if (tumbleT > 0) tumbleT -= dt;
 
-  if (!holding) steerInput *= Math.exp(-dt * 3.2);
+  if (performance.now() - lastMoveT > 90) steerInput *= Math.exp(-dt * 6);
+  if (Math.abs(steerInput) < 0.15) playerX += -playerX * Math.min(1, dt * 0.35);
   playerX += steerInput * dt * (5.4 + speedPct * 3.6);
   playerX -= here.curve * speed * dt * 46;
   playerX = Math.max(-6.8, Math.min(6.8, playerX));
