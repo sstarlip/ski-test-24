@@ -91,7 +91,7 @@ const PTS = [];
   for (let i = 0; i <= NSEG; i++) {
     const z = i * SEG;
     const dir = new THREE.Vector3(Math.sin(heading), 0, Math.cos(heading));
-    PTS.push({ pos: new THREE.Vector3(x, elevAt(z), z), dir, right: new THREE.Vector3(dir.z, 0, -dir.x), curve: curveAt(z) });
+    PTS.push({ pos: new THREE.Vector3(x, elevAt(z), z), dir, right: new THREE.Vector3(-dir.z, 0, dir.x), curve: curveAt(z) });
     heading += curveAt(z) * SEG;
     x += Math.sin(heading) * SEG;
   }
@@ -200,7 +200,7 @@ scene.add(sun);
   geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   geo.setIndex(idx);
   geo.computeVertexNormals();
-  scene.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 })));
+  scene.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, side: THREE.DoubleSide })));
 })();
 
 // ============================== trees ==============================
