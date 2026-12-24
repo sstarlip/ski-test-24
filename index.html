@@ -119,7 +119,8 @@ resize();
 function elevAt(z) {
   return 640 * Math.sin(z * 0.000055)
        + 360 * Math.sin(z * 0.00016 + 1.3)
-       + 130 * Math.sin(z * 0.00052 + 0.4);
+       + 130 * Math.sin(z * 0.00052 + 0.4)
+       - z * 0.0035;
 }
 function curveAt(z) {
   return 1.7 * Math.sin(z * 0.000038 + 0.8)
@@ -128,7 +129,7 @@ function curveAt(z) {
 
 // ---------- Pseudo-3D segments ----------
 const SEG = 200, DRAW = 150, ROAD_W = 2100;
-const CAM_H = 1080, CAM_DEPTH = 0.84;
+const CAM_H = 1420, CAM_DEPTH = 0.84;
 const PLAYER_Z = CAM_H * CAM_DEPTH;
 const MAX_SPEED = SEG * 58;
 const TRACK_LEN = SEG * 620;               // 124,000 world units ≈ 2,480 m
@@ -221,8 +222,8 @@ function step(dt) {
   const speedPct = speed / MAX_SPEED;
 
   // steering: slide input + centrifugal push from curves
-  playerX += steerInput * dt * 2.5 * (0.55 + speedPct * 0.75);
-  playerX -= dt * 2.0 * speedPct * playerSeg.curve * 0.30;
+  playerX += steerInput * dt * 3.6 * (0.7 + speedPct * 0.7);
+  playerX -= dt * 2.0 * speedPct * playerSeg.curve * 0.20;
   playerX = Math.max(-1.9, Math.min(1.9, playerX));
   lean += ((steerInput * 0.38) - lean) * Math.min(1, dt * 9);
 
@@ -324,7 +325,7 @@ function project(seg, which, camX, camY, camZ) {
   return {
     scale,
     x: W / 2 + scale * (-camX) * W / 2,
-    y: H * 0.46 - scale * (wy - camY) * H / 2,
+    y: H * 0.44 - scale * (wy - camY) * H / 2,
     w: scale * ROAD_W * W / 2
   };
 }
@@ -333,7 +334,7 @@ function render(now) {
   // clear every frame first — nothing may ever smear
   ctx.fillStyle = '#a8c8e8'; ctx.fillRect(0, 0, W, H);
   // painted backdrop — real art, panning gently with the curves
-  const bh = H * 0.60;
+  const bh = H * 0.54;
   if (artReady(IMG.backdrop)) {
     const iw = IMG.backdrop.naturalWidth, ih = IMG.backdrop.naturalHeight;
     const sc = Math.max(W / iw, bh / ih) * 1.15;
@@ -541,7 +542,7 @@ function drawElephant(now) {
   ctx.beginPath(); ctx.ellipse(cx + jit, baseY - 4, W * 0.15, 11, 0, 0, 6.29);
   ctx.fillStyle = 'rgba(40,60,90,.20)'; ctx.fill();
 
-  const ew = Math.min(W * 0.56, 360);
+  const ew = Math.min(W * 0.40, 280);
   const eh = ew * (660 / 542);
   ctx.save();
   ctx.translate(cx + jit, baseY + bob);
@@ -598,7 +599,7 @@ function setHold(on, clientX) {
   if (on && clientX !== undefined) {
     if (lastPointerX !== null) {
       const dxp = clientX - lastPointerX;
-      steerInput = Math.max(-1.4, Math.min(1.4, dxp * 0.045));
+      steerInput = Math.max(-1.6, Math.min(1.6, dxp * 0.07));
     }
     lastPointerX = clientX;
   }
