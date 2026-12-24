@@ -527,9 +527,8 @@ function step(dt, now) {
   if (tumbleT > 0) tumbleT -= dt;
 
   if (performance.now() - lastMoveT > 90) steerInput *= Math.exp(-dt * 6);
-  if (Math.abs(steerInput) < 0.15) playerX += -playerX * Math.min(1, dt * 0.8);
+  if (Math.abs(steerInput) < 0.15) playerX += -playerX * Math.min(1, dt * 1.1);
   playerX += steerInput * dt * (4.6 + speedPct * 3.0);
-  playerX -= here.curve * speed * dt * 10;
   playerX = Math.max(-5.6, Math.min(5.6, playerX));
   lean += ((steerInput * 0.9) - lean) * Math.min(1, dt * 7);
 
@@ -619,7 +618,7 @@ function step(dt, now) {
   }
 
   // camera
-  const back = groundPos.clone().addScaledVector(p.dir, -9.5).addScaledVector(p.right, playerX * 0.45);
+  const back = groundPos.clone().addScaledVector(p.dir, -9.5).addScaledVector(p.right, playerX * 0.55);
   back.y = groundPos.y + 4.4;
   camPos.lerp(back, 1 - Math.exp(-dt * 3.6));
   camera.position.copy(camPos);
