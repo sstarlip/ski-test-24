@@ -1,0 +1,728 @@
+// Blackwood Manor owner tracking — single-file Worker (Queen)
+// Routes: POST /api/track, POST /api/feedback, GET /api/stats, GET /owner,
+//         POST /api/stripe-webhook
+const OWNER_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Blackwood Manor \u2014 Owner Stats</title>\n<style>\n  :root { color-scheme: dark; }\n  * { box-sizing: border-box; }\n  body {\n    margin: 0; padding: 20px 16px 48px;\n    background: #100b06; color: #e8dcc0;\n    font: 15px/1.5 Georgia, \"Times New Roman\", serif;\n  }\n  main { max-width: 860px; margin: 0 auto; }\n  h1 { color: #d8b36a; font-size: 24px; margin: 0 0 4px; }\n  h2 { color: #d8b36a; font-size: 18px; margin: 28px 0 8px; border-bottom: 1px solid #5c4825; padding-bottom: 4px; }\n  .sub { color: #b9a06a; font-size: 13px; margin-bottom: 16px; }\n  table { width: 100%; border-collapse: collapse; font-size: 14px; }\n  th, td { padding: 6px 8px; text-align: right; border-bottom: 1px solid #33270f; }\n  th { color: #d8b36a; font-weight: 600; }\n  th:first-child, td:first-child { text-align: left; }\n  tr.today td { color: #ffe9b0; font-weight: 600; }\n  ul { margin: 6px 0; padding-left: 20px; }\n  li { margin: 3px 0; }\n  .empty { color: #8d7c52; font-style: italic; }\n  .fb {\n    background: #171008; border: 1px solid #5c4825; border-radius: 8px;\n    padding: 10px 12px; margin: 8px 0;\n  }\n  .fb .meta { color: #b9a06a; font-size: 12px; margin-bottom: 4px; }\n  .fb .msg { white-space: pre-wrap; word-wrap: break-word; }\n  button {\n    background: linear-gradient(180deg, #6d5322, #4a3714); color: #ffe9b0;\n    border: 1px solid #8a6d35; border-radius: 6px; padding: 7px 14px;\n    font: 600 13px Georgia, serif; cursor: pointer;\n  }\n  button.ghost { background: #241a0d; color: #d8b36a; }\n  #gate { max-width: 420px; margin: 60px auto; text-align: center; }\n  #gate input {\n    width: 100%; padding: 10px; margin: 12px 0;\n    background: #0d0906; color: #e8dcc0; border: 1px solid #5c4825; border-radius: 6px;\n    font: 15px Georgia, serif; text-align: center;\n  }\n  #err { color: #e08a8a; min-height: 18px; font-size: 13px; }\n  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }\n  .bar .spacer { flex: 1; }\n</style>\n</head>\n<body>\n<main>\n  <div id=\"gate\" hidden>\n    <h1>\ud83c\udff0 Blackwood Manor</h1>\n    <div class=\"sub\">Owner stats \u2014 keeper's eyes only</div>\n    <input id=\"code\" type=\"password\" placeholder=\"Owner code\" autocomplete=\"off\">\n    <div id=\"err\"></div>\n    <button id=\"enter\">Open the ledger</button>\n  </div>\n\n  <div id=\"dash\" hidden>\n    <div class=\"bar\">\n      <h1>\ud83c\udff0 Blackwood Manor \u2014 Owner Stats</h1>\n      <div class=\"spacer\"></div>\n      <button class=\"ghost\" id=\"refresh\">Refresh</button>\n      <button class=\"ghost\" id=\"lock\">Lock</button>\n    </div>\n    <div class=\"sub\" id=\"generated\"></div>\n\n    <h2>Who paid \u2014 Manor sales</h2>\n    <div class=\"sub\" id=\"salesSummary\"></div>\n    <table>\n      <thead>\n        <tr><th>Buyer</th><th>Date</th><th>Amount</th></tr>\n      </thead>\n      <tbody id=\"sales\"></tbody>\n    </table>\n\n    <h2>Last 14 days</h2>\n    <table>\n      <thead>\n        <tr><th>Date</th><th>New players</th><th>Active players</th><th>Total play</th><th>Avg session</th><th>Finished</th></tr>\n      </thead>\n      <tbody id=\"days\"></tbody>\n    </table>\n\n    <h2>Where players are stuck</h2>\n    <div id=\"stuck\"></div>\n\n    <h2>Used all their free hints</h2>\n    <div id=\"hints\"></div>\n\n    <h2>Feedback inbox</h2>\n    <div id=\"feedback\"></div>\n  </div>\n</main>\n\n<script>\n(function () {\n  'use strict';\n  var KEY = 'manor_owner_code';\n  var gate = document.getElementById('gate');\n  var dash = document.getElementById('dash');\n  var err = document.getElementById('err');\n\n  function esc(s) {\n    return String(s == null ? '' : s)\n      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n      .replace(/\"/g, '&quot;');\n  }\n  function fmtMinutes(m) {\n    if (!m) return '0m';\n    if (m < 60) return m + 'm';\n    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';\n  }\n  function fmtTime(ts) {\n    try { return new Date(ts).toLocaleString(); } catch (e) { return ''; }\n  }\n  function fmtMoney(cents) {\n    return '$' + ((Number(cents) || 0) / 100).toFixed(2);\n  }\n\n  function showGate(msg) {\n    dash.hidden = true;\n    gate.hidden = false;\n    err.textContent = msg || '';\n  }\n\n  function load() {\n    var code = sessionStorage.getItem(KEY);\n    if (!code) { showGate(''); return; }\n    fetch('/api/stats', { headers: { 'x-owner-code': code } })\n      .then(function (r) {\n        if (r.status === 401) {\n          sessionStorage.removeItem(KEY);\n          showGate('That code didn\u2019t open the door. Try again.');\n          throw new Error('unauthorized');\n        }\n        if (!r.ok) throw new Error('HTTP ' + r.status);\n        return r.json();\n      })\n      .then(render)\n      .catch(function (e) {\n        if (e.message !== 'unauthorized') showGate('Could not load stats: ' + e.message);\n      });\n  }\n\n  function render(data) {\n    gate.hidden = true;\n    dash.hidden = false;\n    var names = data.roomNames || [];\n    function roomName(i) { return names[i] || ('Room ' + i); }\n\n    document.getElementById('generated').textContent =\n      'Updated ' + fmtTime(data.generatedAt) + ' \u00b7 players are per-device (the game has no accounts)';\n\n    var salesEl = document.getElementById('sales');\n    var salesSummary = document.getElementById('salesSummary');\n    if (data.sales && data.sales.list && data.sales.list.length) {\n      salesSummary.textContent = data.sales.count +\n        (data.sales.count === 1 ? ' sale' : ' sales') + ' \u00b7 ' +\n        fmtMoney(data.sales.totalCents) + ' all-time';\n      salesEl.innerHTML = data.sales.list.map(function (s) {\n        return '<tr><td>' + esc(s.name || '\u2014') + '</td>' +\n          '<td>' + esc(fmtTime(s.ts)) + '</td>' +\n          '<td>' + fmtMoney(s.amountCents) + '</td></tr>';\n      }).join('');\n    } else {\n      salesSummary.textContent = '';\n      salesEl.innerHTML = '<tr><td colspan=\"3\" class=\"empty\">No sales recorded yet.</td></tr>';\n    }\n\n    var today = data.days.length ? data.days[data.days.length - 1].date : '';\n    var rows = data.days.slice().reverse().map(function (d) {\n      return '<tr' + (d.date === today ? ' class=\"today\"' : '') + '>' +\n        '<td>' + esc(d.date) + '</td>' +\n        '<td>' + d.newPlayers + '</td>' +\n        '<td>' + d.activePlayers + '</td>' +\n        '<td>' + fmtMinutes(d.totalPlayMinutes) + '</td>' +\n        '<td>' + (d.avgSessionMinutes ? d.avgSessionMinutes + 'm' : '\u2014') + '</td>' +\n        '<td>' + d.finishedCount + '</td></tr>';\n    }).join('');\n    document.getElementById('days').innerHTML = rows || '<tr><td colspan=\"6\" class=\"empty\">No players yet.</td></tr>';\n\n    var stuck = document.getElementById('stuck');\n    if (data.stuckRooms && data.stuckRooms.length) {\n      stuck.innerHTML = '<ul>' + data.stuckRooms.map(function (s) {\n        return '<li><strong>' + esc(s.name) + '</strong> \u2014 ' + s.players +\n          (s.players === 1 ? ' player' : ' players') + ' stuck, longest ' +\n          fmtMinutes(s.longestStuckMinutes) + ' without finding a new clue</li>';\n      }).join('') + '</ul>';\n    } else {\n      stuck.innerHTML = '<div class=\"empty\">Nobody is stuck right now \u2014 or nobody has played long enough to tell.</div>';\n    }\n\n    var hints = document.getElementById('hints');\n    if (data.hintsExhausted && data.hintsExhausted.length) {\n      hints.innerHTML = '<ul>' + data.hintsExhausted.map(function (h) {\n        return '<li><strong>' + esc(h.name) + '</strong> \u2014 ' + h.players +\n          (h.players === 1 ? ' player' : ' players') + ' used all 3 free hints here</li>';\n      }).join('') + '</ul>';\n    } else {\n      hints.innerHTML = '<div class=\"empty\">No room has burned through anyone\u2019s hints yet.</div>';\n    }\n\n    var fb = document.getElementById('feedback');\n    if (data.feedback && data.feedback.length) {\n      fb.innerHTML = data.feedback.map(function (f) {\n        var where = (f.room === null || f.room === undefined) ? 'unknown room' : roomName(f.room);\n        return '<div class=\"fb\"><div class=\"meta\">' + esc(fmtTime(f.ts)) + ' \u00b7 in ' + esc(where) + '</div>' +\n          '<div class=\"msg\">' + esc(f.message) + '</div></div>';\n      }).join('');\n    } else {\n      fb.innerHTML = '<div class=\"empty\">No feedback yet.</div>';\n    }\n  }\n\n  document.getElementById('enter').addEventListener('click', function () {\n    var v = document.getElementById('code').value.trim();\n    if (!v) { err.textContent = 'Enter the owner code.'; return; }\n    sessionStorage.setItem(KEY, v);\n    load();\n  });\n  document.getElementById('code').addEventListener('keydown', function (e) {\n    if (e.key === 'Enter') document.getElementById('enter').click();\n  });\n  document.getElementById('refresh').addEventListener('click', load);\n  document.getElementById('lock').addEventListener('click', function () {\n    sessionStorage.removeItem(KEY);\n    showGate('');\n  });\n\n  load();\n})();\n</script>\n</body>\n</html>\n";
+let trackPost, trackOptions, feedbackPost, feedbackOptions, statsGet;
+{
+// POST /api/track — receives tracker.js beacons, stores per-player-per-day
+// records in KV (binding: MANOR_STATS). Aggregates are rolled up at read
+// time by /api/stats; this function only keeps the latest snapshot per
+// player per day, plus an all-time player record.
+//
+// Keys:
+//   p:<YYYY-MM-DD>:<pid>   latest snapshot for that player that day
+//                          (America/New_York date)
+//   player:<pid>           { firstSeen, lastSeen, foundCount, finished }
+
+const MAX_BODY = 4096;
+const PID_RE = /^[A-Za-z0-9-]{8,64}$/;
+
+function nyDate(ts) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date(ts));
+  const p = {};
+  for (const part of parts) p[part.type] = part.value;
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function clampInt(v, min, max, dflt) {
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, n));
+}
+
+function cleanRoomHints(v) {
+  if (!Array.isArray(v)) return [];
+  return v.slice(0, 32).map(n => clampInt(n, 0, 99, 0));
+}
+
+
+const ALLOWED_ORIGINS = ['https://manor.starbossgames.com', 'https://manor.chunkygrid.com', 'https://blackwood-manor-8iy.pages.dev'];
+function corsHeaders(request) {
+  const o = request.headers.get('Origin') || '';
+  const a = ALLOWED_ORIGINS.includes(o) ? o : ALLOWED_ORIGINS[0];
+  return { 'Access-Control-Allow-Origin': a, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Vary': 'Origin' };
+}
+
+async function handlePost(context) {
+  const kv = context.env.MANOR_STATS;
+  if (!kv) return new Response('stats storage not configured', { status: 500 });
+
+  let raw;
+  try {
+    raw = await context.request.text();
+  } catch (e) {
+    return new Response('bad request', { status: 400 });
+  }
+  if (!raw || raw.length > MAX_BODY) {
+    return new Response('payload too large', { status: 413 });
+  }
+
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch (e) {
+    return new Response('invalid json', { status: 400 });
+  }
+  if (!body || typeof body !== 'object') {
+    return new Response('invalid body', { status: 400 });
+  }
+
+  const pid = typeof body.pid === 'string' ? body.pid : '';
+  if (!PID_RE.test(pid)) {
+    return new Response('invalid pid', { status: 400 });
+  }
+  const sid = typeof body.sid === 'string' && body.sid.length <= 40 ? body.sid : 'nosid';
+  const now = Date.now();
+  const clientTs = clampInt(body.ts, 0, now + 5 * 60 * 1000, now);
+  const sessionSeconds = clampInt(body.sessionSeconds, 0, 7 * 24 * 3600, 0);
+  const date = nyDate(clientTs);
+
+  const save = body.save && typeof body.save === 'object' ? body.save : null;
+  const snap = save ? {
+    room: clampInt(save.room, 0, 60, 0),
+    foundCount: clampInt(save.foundCount, 0, 10000, 0),
+    hints: clampInt(save.hints, 0, 100000, 0),
+    roomHints: cleanRoomHints(save.roomHints),
+    started: clampInt(save.started, 0, now + 5 * 60 * 1000, 0),
+    finished: clampInt(save.finished, 0, now + 5 * 60 * 1000, 0),
+    visitedCount: clampInt(save.visitedCount, 0, 1000, 0)
+  } : null;
+
+  // --- all-time player record ---
+  const playerKey = `player:${pid}`;
+  let player = null;
+  try { player = await kv.get(playerKey, 'json'); } catch (e) { player = null; }
+  const isNewPlayer = !player;
+  if (!player) {
+    player = { firstSeen: now, lastSeen: now, foundCount: 0, finished: 0 };
+  }
+  player.lastSeen = now;
+  if (snap) {
+    player.foundCount = Math.max(player.foundCount || 0, snap.foundCount);
+    if (snap.finished) player.finished = snap.finished;
+  }
+
+  // --- per-day record ---
+  const dayKey = `p:${date}:${pid}`;
+  let rec = null;
+  try { rec = await kv.get(dayKey, 'json'); } catch (e) { rec = null; }
+  if (!rec) {
+    rec = {
+      pid, date,
+      isNew: isNewPlayer,
+      sid,
+      sessionSeconds: 0,   // max seconds seen for the current sid
+      bankedSeconds: 0,    // sum of finished sessions' max seconds
+      sessionCount: 0,
+      firstSeen: now,
+      lastSeen: now,
+      room: snap ? snap.room : 0,
+      foundCount: snap ? snap.foundCount : 0,
+      prevFoundCount: snap ? snap.foundCount : 0,
+      lastProgressTs: snap && snap.started ? snap.started : now,
+      hints: snap ? snap.hints : 0,
+      roomHints: snap ? snap.roomHints : [],
+      started: snap ? snap.started : 0,
+      finished: snap ? snap.finished : 0,
+      visitedCount: snap ? snap.visitedCount : 0
+    };
+  }
+
+  // session accounting: a new sid banks the previous session's seconds
+  if (rec.sid !== sid) {
+    rec.bankedSeconds += rec.sessionSeconds || 0;
+    rec.sessionSeconds = 0;
+    rec.sid = sid;
+    rec.sessionCount += 1;
+  }
+  if (sessionSeconds > rec.sessionSeconds) rec.sessionSeconds = sessionSeconds;
+  if (rec.sessionCount === 0) rec.sessionCount = 1;
+  rec.lastSeen = now;
+  if (isNewPlayer) rec.isNew = true;
+
+  if (snap) {
+    if (snap.foundCount > rec.foundCount) {
+      rec.prevFoundCount = rec.foundCount;
+      rec.foundCount = snap.foundCount;
+      rec.lastProgressTs = now;
+    } else if (snap.foundCount < rec.foundCount) {
+      // save was reset / new game on the same device — treat as fresh progress line
+      rec.prevFoundCount = snap.foundCount;
+      rec.foundCount = snap.foundCount;
+      rec.lastProgressTs = now;
+    }
+    rec.room = snap.room;
+    rec.hints = snap.hints;
+    rec.roomHints = snap.roomHints;
+    rec.started = snap.started;
+    rec.finished = snap.finished;
+    rec.visitedCount = snap.visitedCount;
+  }
+
+  await kv.put(playerKey, JSON.stringify(player));
+  await kv.put(dayKey, JSON.stringify(rec));
+
+  return new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
+
+
+async function onRequestPost(context) {
+  const res = await handlePost(context);
+  const h = new Headers(res.headers);
+  const ch = corsHeaders(context.request);
+  for (const k in ch) h.set(k, ch[k]);
+  return new Response(res.body, { status: res.status, headers: h });
+}
+async function onRequestOptions(context) {
+  return new Response(null, { status: 204, headers: corsHeaders(context.request) });
+}
+
+trackPost = onRequestPost; trackOptions = onRequestOptions;
+}
+{
+// POST /api/feedback — appends a player feedback message to the `feedback`
+// list in KV (binding: MANOR_STATS). Keeps the latest 200 entries.
+// Entry shape: { ts, pid, room, message } — message capped at 1000 chars.
+
+const MAX_BODY = 8192;
+const MAX_MESSAGE = 1000;
+const MAX_ENTRIES = 200;
+
+
+const ALLOWED_ORIGINS = ['https://manor.starbossgames.com', 'https://manor.chunkygrid.com', 'https://blackwood-manor-8iy.pages.dev'];
+function corsHeaders(request) {
+  const o = request.headers.get('Origin') || '';
+  const a = ALLOWED_ORIGINS.includes(o) ? o : ALLOWED_ORIGINS[0];
+  return { 'Access-Control-Allow-Origin': a, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Vary': 'Origin' };
+}
+
+async function handlePost(context) {
+  const kv = context.env.MANOR_STATS;
+  if (!kv) return new Response('stats storage not configured', { status: 500 });
+
+  let raw;
+  try {
+    raw = await context.request.text();
+  } catch (e) {
+    return new Response('bad request', { status: 400 });
+  }
+  if (!raw || raw.length > MAX_BODY) {
+    return new Response('payload too large', { status: 413 });
+  }
+
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch (e) {
+    return new Response('invalid json', { status: 400 });
+  }
+  if (!body || typeof body !== 'object') {
+    return new Response('invalid body', { status: 400 });
+  }
+
+  const message = typeof body.message === 'string' ? body.message.trim().slice(0, MAX_MESSAGE) : '';
+  if (!message) {
+    return new Response('empty message', { status: 400 });
+  }
+  const pid = typeof body.pid === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(body.pid)
+    ? body.pid
+    : 'unknown';
+  const roomNum = Math.floor(Number(body.room));
+  const room = Number.isFinite(roomNum) ? Math.min(60, Math.max(0, roomNum)) : null;
+
+  let list = [];
+  try {
+    const existing = await kv.get('feedback', 'json');
+    if (Array.isArray(existing)) list = existing;
+  } catch (e) { list = []; }
+
+  list.push({ ts: Date.now(), pid, room, message });
+  if (list.length > MAX_ENTRIES) list = list.slice(list.length - MAX_ENTRIES);
+
+  await kv.put('feedback', JSON.stringify(list));
+
+  return new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
+
+
+async function onRequestPost(context) {
+  const res = await handlePost(context);
+  const h = new Headers(res.headers);
+  const ch = corsHeaders(context.request);
+  for (const k in ch) h.set(k, ch[k]);
+  return new Response(res.body, { status: res.status, headers: h });
+}
+async function onRequestOptions(context) {
+  return new Response(null, { status: 204, headers: corsHeaders(context.request) });
+}
+
+feedbackPost = onRequestPost; feedbackOptions = onRequestOptions;
+}
+{
+// GET /api/stats — owner-only rollup for the Blackwood Manor dashboard.
+// Requires header:  x-owner-code: <OWNER_CODE env var, default "QUEEN">
+// Rolls up the per-player-per-day records written by /api/track at read time.
+//
+// Room index order verified against Build 114's registration order:
+// game.js base rooms, then MORE_ROOMS (game.js), then CH2_ROOMS
+// (chapter2.js), then Kitchen + Attic (story-expansion.js).
+// If a future build reorders rooms, fix ROOM_NAMES here and in owner.html.
+
+const ROOM_NAMES = [
+  'Grand Foyer',          // 0
+  'The Library',          // 1
+  'Conservatory',         // 2
+  'Music Room',           // 3
+  'Private Study',        // 4
+  'Portrait Gallery',     // 5
+  "Eleanor's Bedroom",    // 6
+  "Servants' Quarters",   // 7
+  'Wine Cellar',          // 8
+  'Hidden Vault',         // 9
+  'West Passage',         // 10
+  "Clockmaker's Workshop",// 11
+  'Sealed Archive',       // 12
+  'The Kitchen',          // 13
+  'The Attic'             // 14
+];
+const ALL_HINTS = 3; // FREE_ROOM_HINTS in the game: roomHints[i] >= 3 = all free hints used
+
+function nyDate(ts) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date(ts));
+  const p = {};
+  for (const part of parts) p[part.type] = part.value;
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function dateMinusDays(dateStr, days) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() - days);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+async function listAll(kv, prefix, maxKeys) {
+  const keys = [];
+  let cursor = undefined;
+  while (keys.length < maxKeys) {
+    const res = await kv.list({ prefix, cursor, limit: 1000 });
+    for (const k of res.keys) {
+      keys.push(k.name);
+      if (keys.length >= maxKeys) break;
+    }
+    if (res.list_complete || !res.cursor) break;
+    cursor = res.cursor;
+  }
+  return keys;
+}
+
+async function getJSON(kv, key) {
+  try {
+    return await kv.get(key, 'json');
+  } catch (e) {
+    return null;
+  }
+}
+
+function roomName(i) {
+  return ROOM_NAMES[i] || `Room ${i}`;
+}
+
+// ---- sales ("Who paid") ----
+// Records live under sale:<chargeId> and are written by
+// /api/stripe-webhook. The one sale that predates the webhook is seeded
+// here, idempotently, in the exact same shape.
+const SEED_SALE = {
+  name: 'Jammie Sims',
+  email: 'ktmsims0205@gmail.com',
+  amount: 499,
+  currency: 'usd',
+  chargeId: 'ch_3UrPuGEum8PcBXUj1leo1EjZ',
+  paymentIntent: null,
+  ts: 1798410433000, // charge created 2026-12-27 (Stripe `created` 1798410433)
+  source: 'seed'
+};
+
+async function ensureSeedSale(kv) {
+  const key = `sale:${SEED_SALE.chargeId}`;
+  try {
+    const existing = await kv.get(key, 'json');
+    if (!existing) await kv.put(key, JSON.stringify(SEED_SALE));
+  } catch (e) { /* seeding is best-effort; stats still render */ }
+}
+
+async function loadSales(kv) {
+  const keys = await listAll(kv, 'sale:', 5000);
+  const records = [];
+  for (const key of keys) {
+    const rec = await getJSON(kv, key);
+    if (rec && typeof rec === 'object' && Number.isFinite(rec.amount)) {
+      records.push(rec);
+    }
+  }
+  // Dedupe: a purchase may briefly exist under both a payment-intent key
+  // (from checkout.session.completed) and its charge key — keep the
+  // charge-keyed record.
+  const byIntent = new Map();
+  const out = [];
+  for (const rec of records) {
+    if (rec.paymentIntent) {
+      const prev = byIntent.get(rec.paymentIntent);
+      if (prev) {
+        if (!prev.chargeId && rec.chargeId) {
+          out[out.indexOf(prev)] = rec;
+          byIntent.set(rec.paymentIntent, rec);
+        }
+        continue;
+      }
+      byIntent.set(rec.paymentIntent, rec);
+    }
+    out.push(rec);
+  }
+  out.sort((a, b) => (b.ts || 0) - (a.ts || 0)); // newest first
+  return {
+    count: out.length,
+    totalCents: out.reduce((sum, r) => sum + (r.amount || 0), 0),
+    list: out.map(r => ({
+      name: r.name || '',
+      email: r.email || '',
+      amountCents: r.amount || 0,
+      currency: r.currency || 'usd',
+      chargeId: r.chargeId || null,
+      ts: r.ts || 0
+    }))
+  };
+}
+
+async function onRequestGet(context) {
+  const kv = context.env.MANOR_STATS;
+  if (!kv) return new Response('stats storage not configured', { status: 500 });
+
+  const expected = context.env.OWNER_CODE || 'QUEEN';
+  const given = context.request.headers.get('x-owner-code') || '';
+  if (given !== expected) {
+    return new Response(JSON.stringify({ error: 'unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  const now = Date.now();
+  const today = nyDate(now);
+  const DAYS = 14;
+  const MAX_PLAYERS_PER_DAY = 2000;
+
+  // ---- per-day rollup, newest day first internally, reversed at the end ----
+  const days = [];
+  const latestByPid = new Map(); // pid -> most recent day record (for stuck/hints)
+
+  for (let i = 0; i < DAYS; i++) {
+    const date = dateMinusDays(today, i);
+    const keys = await listAll(kv, `p:${date}:`, MAX_PLAYERS_PER_DAY);
+
+    let newPlayers = 0;
+    let activePlayers = 0;
+    let totalPlaySeconds = 0;
+    let totalSessions = 0;
+    let finishedCount = 0;
+
+    for (const key of keys) {
+      const rec = await getJSON(kv, key);
+      if (!rec) continue;
+      activePlayers += 1;
+      if (rec.isNew) newPlayers += 1;
+      totalPlaySeconds += (rec.bankedSeconds || 0) + (rec.sessionSeconds || 0);
+      totalSessions += rec.sessionCount || 1;
+      if (rec.finished && nyDate(rec.finished) === date) finishedCount += 1;
+      if (!latestByPid.has(rec.pid)) latestByPid.set(rec.pid, rec);
+    }
+
+    days.push({
+      date,
+      newPlayers,
+      activePlayers,
+      totalPlayMinutes: Math.round(totalPlaySeconds / 60),
+      avgSessionMinutes: totalSessions > 0
+        ? Math.round((totalPlaySeconds / totalSessions / 60) * 10) / 10
+        : 0,
+      finishedCount
+    });
+  }
+  days.reverse(); // oldest -> newest for the table
+
+  // ---- stuck + hints-exhausted from each player's latest record ----
+  const stuckMap = new Map();  // room -> { room, name, players, longestStuckMinutes }
+  const hintsMap = new Map();  // room -> count
+
+  for (const rec of latestByPid.values()) {
+    // hints exhausted counts every tracked player, finished or not
+    if (Array.isArray(rec.roomHints)) {
+      rec.roomHints.forEach((n, idx) => {
+        if (n >= ALL_HINTS) hintsMap.set(idx, (hintsMap.get(idx) || 0) + 1);
+      });
+    }
+
+    // stuck approximation: unfinished, no clue progress between the last
+    // two snapshots, and it's been a while since their last progress
+    if (!rec.finished && rec.foundCount === rec.prevFoundCount) {
+      const sinceProgress = rec.lastProgressTs || rec.started || rec.firstSeen || now;
+      const stuckMinutes = Math.floor((now - sinceProgress) / 60000);
+      if (stuckMinutes >= 30) {
+        const cur = stuckMap.get(rec.room) || {
+          room: rec.room, name: roomName(rec.room), players: 0, longestStuckMinutes: 0
+        };
+        cur.players += 1;
+        cur.longestStuckMinutes = Math.max(cur.longestStuckMinutes, stuckMinutes);
+        stuckMap.set(rec.room, cur);
+      }
+    }
+  }
+
+  const stuckRooms = [...stuckMap.values()].sort((a, b) => b.players - a.players);
+  const hintsExhausted = [...hintsMap.entries()]
+    .map(([room, players]) => ({ room, name: roomName(room), players }))
+    .sort((a, b) => b.players - a.players);
+
+  const feedbackRaw = await getJSON(kv, 'feedback');
+  const feedback = Array.isArray(feedbackRaw) ? [...feedbackRaw].reverse() : [];
+
+  await ensureSeedSale(kv);
+  const sales = await loadSales(kv);
+
+  return new Response(JSON.stringify({
+    generatedAt: now,
+    roomNames: ROOM_NAMES,
+    days,
+    stuckRooms,
+    hintsExhausted,
+    feedback,
+    sales
+  }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
+
+
+statsGet = onRequestGet;
+}
+
+let stripeWebhookPost;
+{
+// POST /api/stripe-webhook — records Blackwood Manor sales from Stripe.
+// Same logic as functions/api/stripe-webhook.js (keep the two in sync).
+// The signing secret comes from the STRIPE_WEBHOOK_SECRET worker secret;
+// it is never hardcoded. Records: sale:<chargeId> in MANOR_STATS KV.
+
+const MANOR_PAYMENT_LINK = 'plink_1UrOMlEum8PcBXUjZn0c6S6z';
+const MANOR_PRODUCT = 'prod_VtAhk5wzOuGeXD';
+const MANOR_AMOUNT_CENTS = 499;
+const SIG_TOLERANCE_SECONDS = 300;
+
+function hexEncode(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function verifyStripeSignature(rawBody, sigHeader, secret) {
+  if (!sigHeader) return false;
+  let t = null;
+  const v1s = [];
+  for (const part of sigHeader.split(',')) {
+    const [k, v] = part.split('=', 2);
+    if (k === 't') t = v;
+    else if (k === 'v1' && v) v1s.push(v);
+  }
+  if (!t || !v1s.length) return false;
+  const tsNum = Number(t);
+  if (!Number.isFinite(tsNum)) return false;
+  if (Math.abs(Date.now() / 1000 - tsNum) > SIG_TOLERANCE_SECONDS) return false;
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const mac = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`${t}.${rawBody}`)
+  );
+  const expected = hexEncode(mac);
+  return v1s.some(v1 => timingSafeEqual(v1, expected));
+}
+
+function isManorPayment(p) {
+  if (p.paymentLink) return p.paymentLink === MANOR_PAYMENT_LINK;
+  if (p.metadata && (p.metadata.game === 'blackwood-manor' || p.metadata.product === MANOR_PRODUCT)) {
+    return true;
+  }
+  // Fallback: a one-time $4.99 USD charge. Subscription charges always
+  // carry an invoice id, so requiring none keeps ChunkyGrid subs out.
+  return p.amount === MANOR_AMOUNT_CENTS && p.currency === 'usd' && !p.invoice;
+}
+
+function extractPayment(event) {
+  const obj = (event && event.data && event.data.object) || {};
+  if (event.type === 'charge.succeeded') {
+    if (obj.paid === false || obj.status !== 'succeeded') return null;
+    return {
+      name: (obj.billing_details && obj.billing_details.name) || '',
+      email: (obj.billing_details && obj.billing_details.email) || obj.receipt_email || '',
+      amount: obj.amount_captured != null ? obj.amount_captured : obj.amount,
+      currency: obj.currency || 'usd',
+      chargeId: obj.id || null,
+      paymentIntent: obj.payment_intent || null,
+      paymentLink: obj.payment_link || null,
+      metadata: obj.metadata || {},
+      invoice: obj.invoice || null,
+      created: obj.created || null
+    };
+  }
+  if (event.type === 'checkout.session.completed') {
+    if (obj.payment_status !== 'paid') return null;
+    const cd = obj.customer_details || {};
+    return {
+      name: cd.name || '',
+      email: cd.email || obj.customer_email || '',
+      amount: obj.amount_total,
+      currency: obj.currency || 'usd',
+      chargeId: null,
+      paymentIntent: obj.payment_intent || null,
+      paymentLink: obj.payment_link || null,
+      metadata: obj.metadata || {},
+      invoice: null,
+      created: obj.created || null
+    };
+  }
+  return null;
+}
+
+async function handleStripeWebhook(context) {
+  const kv = context.env.MANOR_STATS;
+  if (!kv) return new Response('stats storage not configured', { status: 500 });
+
+  const secret = context.env.STRIPE_WEBHOOK_SECRET;
+  if (!secret) {
+    return new Response('webhook not configured', { status: 500 });
+  }
+
+  let raw;
+  try {
+    raw = await context.request.text();
+  } catch (e) {
+    return new Response('bad request', { status: 400 });
+  }
+
+  const ok = await verifyStripeSignature(
+    raw,
+    context.request.headers.get('stripe-signature'),
+    secret
+  );
+  if (!ok) {
+    return new Response('invalid signature', { status: 400 });
+  }
+
+  let event;
+  try {
+    event = JSON.parse(raw);
+  } catch (e) {
+    return new Response('invalid json', { status: 400 });
+  }
+
+  const json = (obj, status) => new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: { 'Content-Type': 'application/json' }
+  });
+
+  if (!event || (event.type !== 'charge.succeeded' && event.type !== 'checkout.session.completed')) {
+    return json({ received: true, recorded: false, reason: 'event type ignored' });
+  }
+
+  const p = extractPayment(event);
+  if (!p) return json({ received: true, recorded: false, reason: 'not a completed payment' });
+
+  if (!isManorPayment(p)) {
+    return json({ received: true, recorded: false, reason: 'not a Manor payment' });
+  }
+
+  const record = {
+    name: String(p.name || '').slice(0, 200),
+    email: String(p.email || '').slice(0, 200),
+    amount: Math.floor(Number(p.amount)) || 0,
+    currency: String(p.currency || 'usd').slice(0, 8),
+    chargeId: p.chargeId,
+    paymentIntent: p.paymentIntent,
+    ts: p.created ? p.created * 1000 : Date.now(),
+    source: 'stripe-webhook'
+  };
+
+  const key = p.chargeId
+    ? `sale:${p.chargeId}`
+    : (p.paymentIntent ? `sale:pi:${p.paymentIntent}` : null);
+  if (!key) return json({ received: true, recorded: false, reason: 'no id to key on' });
+
+  const existing = await kv.get(key, 'json');
+  if (!existing) {
+    await kv.put(key, JSON.stringify(record));
+  }
+  if (p.chargeId && p.paymentIntent) {
+    const piKey = `sale:pi:${p.paymentIntent}`;
+    if (piKey !== key) {
+      const piRec = await kv.get(piKey, 'json');
+      if (piRec) await kv.delete(piKey);
+    }
+  }
+
+  return json({ received: true, recorded: true });
+}
+
+stripeWebhookPost = handleStripeWebhook;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const ctx = { request, env };
+    if (url.pathname === '/owner') {
+      return new Response(OWNER_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+    if (url.pathname === '/api/track') {
+      if (request.method === 'OPTIONS') return trackOptions(ctx);
+      if (request.method === 'POST') return trackPost(ctx);
+    }
+    if (url.pathname === '/api/feedback') {
+      if (request.method === 'OPTIONS') return feedbackOptions(ctx);
+      if (request.method === 'POST') return feedbackPost(ctx);
+    }
+    if (url.pathname === '/api/stats' && request.method === 'GET') return statsGet(ctx);
+    if (url.pathname === '/api/stripe-webhook' && request.method === 'POST') return stripeWebhookPost(ctx);
+    return new Response('not found', { status: 404 });
+  }
+};
